@@ -1,0 +1,729 @@
+import asyncio
+import logging
+import os
+import io
+import json
+import sys
+import struct
+import subprocess
+from datetime import datetime, timedelta
+
+# ==================== АВТО-УСТАНОВКА БИБЛИОТЕК ====================
+try:
+    from PIL import Image
+except ImportError:
+    print("[!] Модуль Pillow не найден. Автоматическая установка...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "Pillow"])
+    from PIL import Image
+
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.filters import CommandStart, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.types import BufferedInputFile
+from aiogram.exceptions import TelegramBadRequest
+
+# ==================== НАСТРОЙКА ЛОГИРОВАНИЯ ====================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - [%(levelname)s] - %(name)s - (%(filename)s:%(lineno)d) - %(message)s"
+)
+logger = logging.getLogger("ShishaniTools")
+
+# ==================== КОНФИГУРАЦИЯ БОТА ====================
+BOT_TOKEN = "8636106283:AAGAC8QJxAo32YKwGOGfjCBjOGVBtwekon0"
+ADMIN_ID = 7438196141  # Строгий ID администратора
+
+CHANNEL_USERNAME = "@Frozen_crmp"
+CHANNEL_ID = -1002033517632
+ADMIN_USERNAME = "@Frozen_Shishan"
+
+# ID Премиум Эмодзи
+EMOJI_PRIVATES = "5960888357390126718"
+EMOJI_CHANNELS = "5766879414704935108"
+EMOJI_CONVERT = "5877332341331857066"
+EMOJI_ADMIN = "5260268501515377807"
+
+DATA_FILE = "bot_database.json"
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+
+# ==================== FSM СОСТОЯНИЯ ====================
+class AdminStates(StatesGroup):
+    waiting_for_broadcast = State()
+    waiting_for_ban = State()
+    waiting_for_unban = State()
+    waiting_for_threshold = State()
+
+class ConvertStates(StatesGroup):
+    waiting_for_file = State()
+
+# ==================== БАЗА ДАННЫХ ====================
+def load_db() -> dict:
+    default_db = {
+        "users": {},
+        "conversions_count": 0,
+        "maintenance": False,
+        "private_threshold": 100
+    }
+    try:
+        if os.path.exists(DATA_FILE):
+            with open(DATA_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                for key in default_db:
+                    if key not in data:
+                        data[key] = default_db[key]
+                return data
+        return default_db
+    except Exception as e:
+        logger.error(f"Ошибка загрузки БД: {e}", exc_info=True)
+        return default_db
+
+def save_db(db_data: dict):
+    try:
+        with open(DATA_FILE, 'w', encoding='utf-8') as f:
+            json.dump(db_data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.error(f"Ошибка сохранения БД: {e}", exc_info=True)
+
+def update_user_activity(user_id: int):
+    db = load_db()
+    uid_str = str(user_id)
+    now_str = datetime.now().isoformat()
+
+    if uid_str not in db["users"]:
+        db["users"][uid_str] = {
+            "joined": now_str,
+            "last_active": now_str,
+            "banned": False
+        }
+    else:
+        db["users"][uid_str]["last_active"] = now_str
+
+    save_db(db)
+
+def is_user_banned(user_id: int) -> bool:
+    db = load_db()
+    return db["users"].get(str(user_id), {}).get("banned", False)
+
+def increment_conversions():
+    db = load_db()
+    db["conversions_count"] += 1
+    save_db(db)
+
+def get_stats() -> dict:
+    db = load_db()
+    users = db["users"]
+    now = datetime.now()
+
+    total_users = len(users)
+    banned_users = sum(1 for u in users.values() if u.get("banned", False))
+    
+    online_15m = 0
+    active_24h = 0
+
+    for u in users.values():
+        last_active_str = u.get("last_active")
+        if last_active_str:
+            try:
+                last_active = datetime.fromisoformat(last_active_str)
+                delta = now - last_active
+                if delta <= timedelta(minutes=15):
+                    online_15m += 1
+                if delta <= timedelta(hours=24):
+                    active_24h += 1
+            except Exception:
+                pass
+
+    return {
+        "total_users": total_users,
+        "online_15m": online_15m,
+        "active_24h": active_24h,
+        "banned_users": banned_users,
+        "conversions_count": db["conversions_count"],
+        "maintenance": db["maintenance"],
+        "private_threshold": db["private_threshold"]
+    }
+
+# ==================== РЕАЛЬНЫЙ КОНВЕРТЕР ТЕКСТУР ====================
+class FileConverter:
+    @staticmethod
+    def png_to_bmp(input_bytes: bytes) -> bytes:
+        image = Image.open(io.BytesIO(input_bytes))
+        if image.mode in ('RGBA', 'LA', 'P'):
+            rgb_image = Image.new('RGB', image.size, (255, 255, 255))
+            if image.mode == 'P':
+                image = image.convert('RGBA')
+            if image.mode in ('RGBA', 'LA'):
+                rgb_image.paste(image, mask=image.split()[-1])
+            else:
+                rgb_image.paste(image)
+            image = rgb_image
+        output = io.BytesIO()
+        image.save(output, format='BMP')
+        return output.getvalue()
+
+    @staticmethod
+    def bmp_to_png(input_bytes: bytes) -> bytes:
+        image = Image.open(io.BytesIO(input_bytes))
+        output = io.BytesIO()
+        image.save(output, format='PNG')
+        return output.getvalue()
+
+    @staticmethod
+    def png_to_btx(input_bytes: bytes) -> bytes:
+        """Упаковка PNG в бинарный контейнер BTX с метаданными ширины и высоты"""
+        image = Image.open(io.BytesIO(input_bytes))
+        width, height = image.size
+        
+        png_output = io.BytesIO()
+        image.save(png_output, format='PNG')
+        png_data = png_output.getvalue()
+
+        # Структура заголовка BTX для CRMP: Magic (4B), Width (2B), Height (2B), FormatID (4B), DataLen (4B)
+        header = struct.pack('<4sHHII', b'BTX\x00', width, height, 1, len(png_data))
+        return header + png_data
+
+    @staticmethod
+    def btx_to_png(input_bytes: bytes) -> bytes:
+        """Распаковка BTX файла и извлечение изображения"""
+        # Поиск сигнатуры PNG внутри файла
+        png_magic = b'\x89PNG\r\n\x1a\n'
+        idx = input_bytes.find(png_magic)
+        
+        if idx != -1:
+            raw_png = input_bytes[idx:]
+            image = Image.open(io.BytesIO(raw_png))
+            output = io.BytesIO()
+            image.save(output, format='PNG')
+            return output.getvalue()
+        
+        # Поиск сигнатуры JPEG/WEBP если BTX упакован иначе
+        jpg_magic = b'\xff\xd8\xff'
+        idx_jpg = input_bytes.find(jpg_magic)
+        if idx_jpg != -1:
+            image = Image.open(io.BytesIO(input_bytes[idx_jpg:]))
+            output = io.BytesIO()
+            image.save(output, format='PNG')
+            return output.getvalue()
+
+        # Если файл без заголовочной маски, пробуем открыть со смещением
+        if len(input_bytes) > 16:
+            try:
+                image = Image.open(io.BytesIO(input_bytes[16:]))
+                output = io.BytesIO()
+                image.save(output, format='PNG')
+                return output.getvalue()
+            except Exception:
+                pass
+
+        raise ValueError("Не удалось распознать формат текстуры BTX.")
+
+    @staticmethod
+    def bmp_to_btx(input_bytes: bytes) -> bytes:
+        png_bytes = FileConverter.bmp_to_png(input_bytes)
+        return FileConverter.png_to_btx(png_bytes)
+
+    @staticmethod
+    def btx_to_bmp(input_bytes: bytes) -> bytes:
+        png_bytes = FileConverter.btx_to_png(input_bytes)
+        return FileConverter.png_to_bmp(png_bytes)
+
+# ==================== ПРОВЕРКИ И ВАЛИДАЦИЯ ====================
+async def check_subscription(user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        return member.status in ["creator", "administrator", "member"]
+    except Exception as e:
+        logger.error(f"Ошибка проверки подписки: {e}")
+        return False
+
+async def pre_check(user_id: int) -> bool:
+    update_user_activity(user_id)
+    if is_user_banned(user_id):
+        return False
+    db = load_db()
+    if db["maintenance"] and user_id != ADMIN_ID:
+        return False
+    return True
+
+# ==================== КЛАВИАТУРЫ С ПРЕМИУМ-ЭМОДЗИ ====================
+def get_main_keyboard(user_id: int):
+    builder = InlineKeyboardBuilder()
+
+    btn_privates = types.InlineKeyboardButton(
+        text="Приваты",
+        callback_data="menu_privates",
+        icon_custom_emoji_id=EMOJI_PRIVATES
+    )
+    btn_channels = types.InlineKeyboardButton(
+        text="Каналы",
+        callback_data="menu_channels",
+        icon_custom_emoji_id=EMOJI_CHANNELS
+    )
+    btn_convert = types.InlineKeyboardButton(
+        text="Конвертация",
+        callback_data="menu_convert",
+        icon_custom_emoji_id=EMOJI_CONVERT
+    )
+
+    builder.row(btn_privates)
+    builder.row(btn_channels, btn_convert)
+
+    if user_id == ADMIN_ID:
+        btn_admin = types.InlineKeyboardButton(
+            text="👑 Админ Панель",
+            callback_data="admin_panel",
+            icon_custom_emoji_id=EMOJI_ADMIN
+        )
+        builder.row(btn_admin)
+
+    return builder.as_markup()
+
+def get_sub_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.row(types.InlineKeyboardButton(text="Подписаться на канал", url=f"https://t.me/{CHANNEL_USERNAME[1:]}"))
+    builder.row(types.InlineKeyboardButton(text="Проверить подписку", callback_data="check_sub"))
+    return builder.as_markup()
+
+def get_back_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.row(types.InlineKeyboardButton(text="Назад в меню", callback_data="back_to_main"))
+    return builder.as_markup()
+
+# ==================== ОБРАБОТКА /start ====================
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message, state: FSMContext):
+    user = message.from_user
+    if not await pre_check(user.id):
+        if is_user_banned(user.id):
+            await message.answer("<b>❌ Ваш аккаунт заблокирован!</b>", parse_mode="HTML")
+        else:
+            await message.answer("<b>🛠 Бот на техническом обслуживании.</b>", parse_mode="HTML")
+        return
+
+    await state.clear()
+    is_sub = await check_subscription(user.id)
+
+    if not is_sub:
+        await message.answer(
+            f"<b>Для использования бота необходима подписка на канал {CHANNEL_USERNAME}</b>\n\n"
+            f"<b>1. Подпишитесь на канал</b>\n"
+            f"<b>2. Нажмите кнопку \"Проверить подписку\"</b>",
+            reply_markup=get_sub_keyboard(),
+            parse_mode="HTML"
+        )
+        return
+
+    welcome_text = (
+        "<b>Shishani Tools - бот помощник для удобной навигации по проектам и каналам SHISHANI</b>\n\n"
+        "<blockquote><b>по всем вопросам писать: @Frozen_Shishan</b></blockquote>"
+    )
+    await message.answer(welcome_text, reply_markup=get_main_keyboard(user.id), parse_mode="HTML")
+
+# ==================== ОБРАБОТЧИКИ МЕНЮ И КНОПОК ====================
+@dp.callback_query(F.data == "check_sub")
+async def process_check_sub(callback: types.CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    if await check_subscription(user_id):
+        await callback.answer("Подписка подтверждена!", show_alert=True)
+        await cmd_start(callback.message, state)
+    else:
+        await callback.answer("Вы все еще не подписаны на канал!", show_alert=True)
+
+@dp.callback_query(F.data == "back_to_main")
+async def process_back_main(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    user_id = callback.from_user.id
+    welcome_text = (
+        "<b>Shishani Tools - бот помощник для удобной навигации по проектам и каналам SHISHANI</b>\n\n"
+        "<blockquote><b>по всем вопросам писать: @Frozen_Shishan</b></blockquote>"
+    )
+    await callback.message.edit_text(welcome_text, reply_markup=get_main_keyboard(user_id), parse_mode="HTML")
+    await callback.answer()
+
+@dp.callback_query(F.data == "menu_privates")
+async def process_privates_menu(callback: types.CallbackQuery):
+    stats = get_stats()
+    builder = InlineKeyboardBuilder()
+
+    if stats["total_users"] >= stats["private_threshold"]:
+        builder.row(types.InlineKeyboardButton(text="Бесплатный приват", callback_data="free_private"))
+
+    builder.row(types.InlineKeyboardButton(text="Назад в главное меню", callback_data="back_to_main"))
+
+    text = (
+        f"<b><tg-emoji emoji-id='{EMOJI_PRIVATES}'>🔒</tg-emoji> Наши приваты:</b>\n"
+        f"<b>Приват моделеров: 1.299₽</b>\n"
+        f"<b>Приват редакторов: 100₽</b>\n"
+        f"<blockquote><b>До открытия привата {stats['total_users']}/{stats['private_threshold']} пользователей</b></blockquote>\n"
+        f"<b>Приват редакторов #2: 40₽</b>"
+    )
+    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+@dp.callback_query(F.data == "free_private")
+async def process_free_private(callback: types.CallbackQuery):
+    stats = get_stats()
+    if stats["total_users"] >= stats["private_threshold"]:
+        await callback.answer("Открываем доступ!", show_alert=False)
+        await bot.send_message(
+            chat_id=callback.from_user.id,
+            text="<b>Поздравляем! Вы получаете доступ к бесплатному привату!</b>\n\n"
+                 "<b>Ссылка на приват:</b>\n"
+                 "https://t.me/+gH-FtYx7gOlmNTky",
+            parse_mode='HTML',
+            disable_web_page_preview=True
+        )
+    else:
+        await callback.answer(
+            f"Приват недоступен! Накоплено {stats['total_users']}/{stats['private_threshold']} пользователей",
+            show_alert=True
+        )
+
+@dp.callback_query(F.data == "menu_channels")
+async def process_channels_menu(callback: types.CallbackQuery):
+    builder = InlineKeyboardBuilder()
+    builder.row(types.InlineKeyboardButton(text="Frozen CRM Project", url="https://t.me/Frozen_crmp"))
+    builder.row(types.InlineKeyboardButton(text="Shishani MTA", url="https://t.me/Shishani_mta"))
+    builder.row(types.InlineKeyboardButton(text="Shishani Tuning", url="https://t.me/Shishani_Tuning"))
+    builder.row(types.InlineKeyboardButton(text="CRMP Tutorial", url="https://t.me/Crmp_Tutorial"))
+    builder.row(types.InlineKeyboardButton(text="Назад в главное меню", callback_data="back_to_main"))
+
+    text = f"<b><tg-emoji emoji-id='{EMOJI_CHANNELS}'>📢</tg-emoji> Наши каналы:</b>"
+    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+@dp.callback_query(F.data == "menu_convert")
+async def process_convert_menu(callback: types.CallbackQuery):
+    builder = InlineKeyboardBuilder()
+    builder.row(types.InlineKeyboardButton(text="PNG → BMP", callback_data="conv_png_bmp"))
+    builder.row(types.InlineKeyboardButton(text="BMP → PNG", callback_data="conv_bmp_png"))
+    builder.row(types.InlineKeyboardButton(text="PNG → BTX", callback_data="conv_png_btx"))
+    builder.row(types.InlineKeyboardButton(text="BTX → PNG", callback_data="conv_btx_png"))
+    builder.row(types.InlineKeyboardButton(text="BMP → BTX", callback_data="conv_bmp_btx"))
+    builder.row(types.InlineKeyboardButton(text="BTX → BMP", callback_data="conv_btx_bmp"))
+    builder.row(types.InlineKeyboardButton(text="Назад в главное меню", callback_data="back_to_main"))
+
+    text = (
+        f"<b><tg-emoji emoji-id='{EMOJI_CONVERT}'>🔄</tg-emoji> Конвертация файлов</b>\n\n"
+        "<b>Доступные форматы:</b>\n"
+        "<b>• PNG - изображения</b>\n"
+        "<b>• BMP - растровые изображения</b>\n"
+        "<b>• BTX - текстуры CRMP / GTA Mobile</b>\n\n"
+        "<b>Выберите тип конвертации, затем отправьте файл</b>"
+    )
+    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("conv_"))
+async def process_conv_choice(callback: types.CallbackQuery, state: FSMContext):
+    conv_type = callback.data[5:]
+    await state.update_data(conv_type=conv_type)
+    await state.set_state(ConvertStates.waiting_for_file)
+
+    format_names = {
+        'png_bmp': 'PNG → BMP (.png)',
+        'bmp_png': 'BMP → PNG (.bmp)',
+        'png_btx': 'PNG → BTX (.png)',
+        'btx_png': 'BTX → PNG (.btx)',
+        'bmp_btx': 'BMP → BTX (.bmp)',
+        'btx_bmp': 'BTX → BMP (.btx)'
+    }
+
+    await callback.message.edit_text(
+        f"<b>Выбрана конвертация: {format_names.get(conv_type, conv_type)}</b>\n\n"
+        "<b>Отправьте файл в чат как документ!</b>\n"
+        "<b>Максимальный размер: 20 МБ</b>",
+        reply_markup=get_back_keyboard(),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+@dp.message(ConvertStates.waiting_for_file, F.document)
+async def process_file_convert(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    conv_type = data.get("conv_type")
+
+    document = message.document
+    file_name = document.file_name.lower()
+
+    expected_exts = {
+        'png_bmp': ['png'], 'bmp_png': ['bmp'],
+        'png_btx': ['png'], 'btx_png': ['btx'],
+        'bmp_btx': ['bmp'], 'btx_bmp': ['btx']
+    }
+
+    expected = expected_exts.get(conv_type, [])
+    if not any(file_name.endswith(f".{ext}") for ext in expected):
+        await message.answer("<b>⚠️ Неверный формат файла! Отправьте нужный файл.</b>", parse_mode="HTML")
+        return
+
+    status_msg = await message.answer("<b>⏳ Скачивание и конвертация текстуры...</b>", parse_mode="HTML")
+
+    try:
+        file_io = await bot.download(document.file_id)
+        file_bytes = file_io.read()
+
+        converter = FileConverter()
+        output_bytes = None
+        out_ext = None
+
+        if conv_type == 'png_bmp':
+            output_bytes = converter.png_to_bmp(file_bytes)
+            out_ext = 'bmp'
+        elif conv_type == 'bmp_png':
+            output_bytes = converter.bmp_to_png(file_bytes)
+            out_ext = 'png'
+        elif conv_type == 'png_btx':
+            output_bytes = converter.png_to_btx(file_bytes)
+            out_ext = 'btx'
+        elif conv_type == 'btx_png':
+            output_bytes = converter.btx_to_png(file_bytes)
+            out_ext = 'png'
+        elif conv_type == 'bmp_btx':
+            output_bytes = converter.bmp_to_btx(file_bytes)
+            out_ext = 'btx'
+        elif conv_type == 'btx_bmp':
+            output_bytes = converter.btx_to_bmp(file_bytes)
+            out_ext = 'bmp'
+
+        if output_bytes:
+            increment_conversions()
+            await status_msg.delete()
+
+            original_name = document.file_name.rsplit('.', 1)[0]
+            output_name = f"{original_name}_converted.{out_ext}"
+            input_file = BufferedInputFile(output_bytes, filename=output_name)
+
+            await message.reply_document(
+                document=input_file,
+                caption=f"<b>✅ Конвертация завершена!</b>\n<b>Файл: {output_name}</b>",
+                parse_mode="HTML"
+            )
+            await state.clear()
+    except Exception as e:
+        logger.error(f"Ошибка конвертации: {e}", exc_info=True)
+        await status_msg.edit_text(f"<b>❌ Ошибка при обработке файла: {e}</b>", parse_mode="HTML")
+
+# ==================== АДМИН ПАНЕЛЬ (ТОЛЬКО ДЛЯ ID 7438196141) ====================
+@dp.message(Command("admin"))
+async def cmd_admin(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await show_admin_panel_msg(message)
+
+@dp.callback_query(F.data == "admin_panel")
+async def process_admin_panel(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Доступ запрещен!", show_alert=True)
+        return
+    await show_admin_panel_callback(callback)
+
+async def show_admin_panel_callback(callback: types.CallbackQuery):
+    stats = get_stats()
+    maint = "ВКЛ ⚠️" if stats["maintenance"] else "ВЫКЛ ✅"
+
+    text = (
+        "<b>👑 Панель Администратора</b>\n\n"
+        "<b>📊 Статистика бота:</b>\n"
+        f"<b>• Всего пользователей: {stats['total_users']}</b>\n"
+        f"<b>• В сети (за 15 мин): {stats['online_15m']}</b>\n"
+        f"<b>• Активных (за 24 ч): {stats['active_24h']}</b>\n"
+        f"<b>• Заблокированных: {stats['banned_users']}</b>\n"
+        f"<b>• Выполнено конвертаций: {stats['conversions_count']}</b>\n"
+        f"<b>• Порог бесплатного привата: {stats['private_threshold']} чел.</b>\n"
+        f"<b>• Тех. обслуживание: {maint}</b>"
+    )
+
+    builder = InlineKeyboardBuilder()
+    builder.row(types.InlineKeyboardButton(text="📢 Сделать рассылку", callback_data="admin_broadcast"))
+    builder.row(types.InlineKeyboardButton(text="🔄 Обновить статистику", callback_data="admin_panel"))
+    builder.row(types.InlineKeyboardButton(text="🛠 Режим обслуживания", callback_data="admin_toggle_maint"))
+    builder.row(
+        types.InlineKeyboardButton(text="⛔ Заблокировать", callback_data="admin_ban"),
+        types.InlineKeyboardButton(text="✅ Разблокировать", callback_data="admin_unban")
+    )
+    builder.row(types.InlineKeyboardButton(text="📂 Экспорт базы (TXT)", callback_data="admin_export"))
+    builder.row(types.InlineKeyboardButton(text="⚙️ Изменить порог привата", callback_data="admin_set_threshold"))
+    builder.row(types.InlineKeyboardButton(text="🏠 Назад в меню", callback_data="back_to_main"))
+
+    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+async def show_admin_panel_msg(message: types.Message):
+    stats = get_stats()
+    maint = "ВКЛ ⚠️" if stats["maintenance"] else "ВЫКЛ ✅"
+
+    text = (
+        "<b>👑 Панель Администратора</b>\n\n"
+        "<b>📊 Статистика бота:</b>\n"
+        f"<b>• Всего пользователей: {stats['total_users']}</b>\n"
+        f"<b>• В сети (за 15 мин): {stats['online_15m']}</b>\n"
+        f"<b>• Активных (за 24 ч): {stats['active_24h']}</b>\n"
+        f"<b>• Заблокированных: {stats['banned_users']}</b>\n"
+        f"<b>• Выполнено конвертаций: {stats['conversions_count']}</b>\n"
+        f"<b>• Порог бесплатного привата: {stats['private_threshold']} чел.</b>\n"
+        f"<b>• Тех. обслуживание: {maint}</b>"
+    )
+
+    builder = InlineKeyboardBuilder()
+    builder.row(types.InlineKeyboardButton(text="📢 Сделать рассылку", callback_data="admin_broadcast"))
+    builder.row(types.InlineKeyboardButton(text="🔄 Обновить статистику", callback_data="admin_panel"))
+    builder.row(types.InlineKeyboardButton(text="🛠 Режим обслуживания", callback_data="admin_toggle_maint"))
+    builder.row(
+        types.InlineKeyboardButton(text="⛔ Заблокировать", callback_data="admin_ban"),
+        types.InlineKeyboardButton(text="✅ Разблокировать", callback_data="admin_unban")
+    )
+    builder.row(types.InlineKeyboardButton(text="📂 Экспорт базы (TXT)", callback_data="admin_export"))
+    builder.row(types.InlineKeyboardButton(text="⚙️ Изменить порог привата", callback_data="admin_set_threshold"))
+    builder.row(types.InlineKeyboardButton(text="🏠 Назад в меню", callback_data="back_to_main"))
+
+    await message.answer(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+
+@dp.callback_query(F.data == "admin_toggle_maint")
+async def process_toggle_maint(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    db = load_db()
+    db["maintenance"] = not db["maintenance"]
+    save_db(db)
+    await callback.answer(f"Режим обслуживания: {'ВКЛ' if db['maintenance'] else 'ВЫКЛ'}")
+    await show_admin_panel_callback(callback)
+
+@dp.callback_query(F.data == "admin_export")
+async def process_admin_export(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    db = load_db()
+    export_text = "ID;Joined_Date;Last_Active;Banned\n"
+    for uid, info in db["users"].items():
+        export_text += f"{uid};{info.get('joined')};{info.get('last_active')};{info.get('banned')}\n"
+
+    doc = BufferedInputFile(export_text.encode('utf-8'), filename="users_base.txt")
+    await bot.send_document(chat_id=ADMIN_ID, document=doc, caption="<b>📂 Экспорт базы данных</b>", parse_mode="HTML")
+    await callback.answer()
+
+@dp.callback_query(F.data == "admin_broadcast")
+async def process_broadcast_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.waiting_for_broadcast)
+    builder = InlineKeyboardBuilder()
+    builder.row(types.InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel"))
+
+    await callback.message.edit_text(
+        "<b>📢 Отправьте или перешлите пост для рассылки всем пользователям бота:</b>",
+        reply_markup=builder.as_markup(),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+@dp.message(AdminStates.waiting_for_broadcast)
+async def process_broadcast_send(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+
+    db = load_db()
+    users = [int(uid) for uid, uinfo in db["users"].items() if not uinfo.get("banned", False)]
+
+    status_msg = await message.answer(f"<b>⏳ Запуск рассылки на {len(users)} пользователей...</b>", parse_mode="HTML")
+    success, failed = 0, 0
+
+    for uid in users:
+        try:
+            await bot.copy_message(chat_id=uid, from_chat_id=message.chat.id, message_id=message.message_id)
+            success += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            failed += 1
+
+    await status_msg.edit_text(
+        f"<b>✅ Рассылка завершена!</b>\n\n"
+        f"<b>• Доставлено: {success}</b>\n"
+        f"<b>• Ошибок: {failed}</b>",
+        parse_mode="HTML"
+    )
+
+@dp.callback_query(F.data == "admin_ban")
+async def process_ban_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.waiting_for_ban)
+    await callback.message.edit_text("<b>⛔ Введите Telegram ID для блокировки:</b>", parse_mode="HTML")
+
+@dp.message(AdminStates.waiting_for_ban)
+async def process_ban_submit(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    try:
+        target_id = int(message.text.strip())
+        db = load_db()
+        uid_str = str(target_id)
+        if uid_str not in db["users"]:
+            db["users"][uid_str] = {"joined": datetime.now().isoformat(), "last_active": datetime.now().isoformat(), "banned": True}
+        else:
+            db["users"][uid_str]["banned"] = True
+        save_db(db)
+        await message.answer(f"<b>⛔ Пользователь {target_id} заблокирован!</b>", parse_mode="HTML")
+    except ValueError:
+        await message.answer("<b>⚠️ Введите числовой ID!</b>", parse_mode="HTML")
+
+@dp.callback_query(F.data == "admin_unban")
+async def process_unban_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.waiting_for_unban)
+    await callback.message.edit_text("<b>✅ Введите Telegram ID для разблокировки:</b>", parse_mode="HTML")
+
+@dp.message(AdminStates.waiting_for_unban)
+async def process_unban_submit(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    try:
+        target_id = int(message.text.strip())
+        db = load_db()
+        uid_str = str(target_id)
+        if uid_str in db["users"]:
+            db["users"][uid_str]["banned"] = False
+            save_db(db)
+            await message.answer(f"<b>✅ Пользователь {target_id} разблокирован!</b>", parse_mode="HTML")
+        else:
+            await message.answer("<b>⚠️ Пользователь не найден!</b>", parse_mode="HTML")
+    except ValueError:
+        await message.answer("<b>⚠️ Введите числовой ID!</b>", parse_mode="HTML")
+
+@dp.callback_query(F.data == "admin_set_threshold")
+async def process_threshold_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminStates.waiting_for_threshold)
+    await callback.message.edit_text("<b>⚙️ Введите новое число пользователей для привата:</b>", parse_mode="HTML")
+
+@dp.message(AdminStates.waiting_for_threshold)
+async def process_threshold_submit(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    try:
+        val = int(message.text.strip())
+        db = load_db()
+        db["private_threshold"] = val
+        save_db(db)
+        await message.answer(f"<b>⚙️ Порог установлен на {val} чел.!</b>", parse_mode="HTML")
+    except ValueError:
+        await message.answer("<b>⚠️ Введите число!</b>", parse_mode="HTML")
+
+# ==================== ЗАПУСК ====================
+async def main():
+    logger.info("Запуск бота...")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
